@@ -77,6 +77,22 @@ program eBDIMS2
 	integer :: num_correspondent_residues
 	integer, allocatable :: corr_res_list(:,:)
 
+	! ---- Checkpoint / restart variables ----
+	character (len = 10)  :: wall_time_limit_str
+	integer               :: wall_time_limit_s        ! wall-clock limit in seconds
+	integer               :: time_start(3)            ! clock at program start
+	integer               :: wall_elapsed             ! seconds since start
+	integer               :: ckpt_write_freq          ! steps between checkpoint saves
+	logical               :: restart_exists           ! whether a restart file exists
+	integer               :: restart_run              ! step number saved in restart
+	double precision      :: restart_DIMS_parameter   ! DIMS value saved in restart
+	double precision      :: restart_DIMS_progress    ! DIMS progress saved in restart
+	integer               :: restart_n_improvements   ! n_improvements from restart
+	integer               :: restart_n_frames         ! n_frames from restart
+	integer               :: restart_iseed            ! iseed from restart
+	integer               :: restart_time_cum         ! accumulated time from restart
+	! -----------------------------------------
+
 
 	double precision, parameter :: pi = 3.141593d0					!PI constant
 	double precision, parameter :: k_B = 1.380649d0 !E-23				!Boltzmann constant
@@ -85,13 +101,13 @@ program eBDIMS2
 	integer, parameter :: Slim = 3, exp_cart = 6					!edENM parameter
 	double precision, parameter :: conv_kcal_N_stiff = 0.69477d0			!Conversion factor between kcal/mol/Å^2 and N/m
 	double precision, parameter :: temp = 300.0d0 					!Temperature - K
-	integer, parameter :: itempsmax = 10000000					!Total number of iteration steps
+	integer, parameter :: itempsmax = 2000000000					!Total number of iteration steps
 	integer, parameter :: k_steps = 10  						!Biasing frequency	
 	integer, parameter :: num_step_print_force_list = 100000 			!Number of steps force list results are printed
 	integer, parameter :: num_step_force_list_update = 1000 			!Number of steps the force list is updated
 	integer, parameter :: cutoff_protein = 8 					!edENM cutoff for intra-chain springs
 	integer, parameter :: cutoff_chains = 8 					!edENM cutoff for inter-chain springs
-	integer, parameter :: num_threads = 16 						!Number of threads for OpenMP parallelization
+	integer, parameter :: num_threads = 32 						!Number of threads for OpenMP parallelization
 
 
 	!$ call omp_set_num_threads(num_threads)
@@ -104,11 +120,23 @@ program eBDIMS2
 	call getarg(4, chain_tar)
 	call getarg(5, save_frames_frequency_str)
 	call getarg(6, DIMS_convergence_str)
+	call getarg(7, wall_time_limit_str)
 
 	read (save_frames_frequency_str, *) save_frames_frequency
 	read (DIMS_convergence_str, *) DIMS_convergence
+	! wall_time_limit_str is in HOURS; convert to seconds.
+	! If not provided (empty string) default to 23 hours (82800 s).
+	if (len_trim(wall_time_limit_str) == 0) then
+		wall_time_limit_s = 82800
+	else
+		read (wall_time_limit_str, *) wall_time_limit_s
+		wall_time_limit_s = wall_time_limit_s * 3600
+	end if
+	! Write a checkpoint every 50000 steps
+	ckpt_write_freq = 50000
 
 	print *, "Computing eBDIMS2 transition from "//trim(pdb_ref)//" to "//trim(pdb_tar)
+	print *, "Wall-clock limit (s): ", wall_time_limit_s
 	print *
 
 	!!!! READ CA OF REFERENCE AND TARGET STRUCTURES
@@ -190,41 +218,17 @@ program eBDIMS2
 	!!! INITIALIZATION OF VELOCITIES !!!
 
 	call itime(time)
+	call itime(time_start)     ! record wall-clock start for time-limit checks
 	time_prev = time
 	time_cum = 0
 
-	open(20,file='log_time.txt',status='new')
-	write(20,'(a29)') "#Time (s)    DIMS conv (%)   "
-
-	open(53,file='log.txt',status='new')
-900	format(a28)
-	write(53,900) "Welcome: eBDIMS is starting!"
-
-910 format(a14,1x,i2,1x,i2,1x,i2)
-    write(53,910) "Starting time:", time(1),time(2),time(3)
-
-	iseed = time(2) + time(3)
-	call amrset(iseed)
+	! Defaults; overridden if restart file is found
+	DIMS_progress = 0.0d0
 
 	allocate(v(n_beads_ref))
 	allocate(vx(n_beads_ref))
 	allocate(vy(n_beads_ref))
 	allocate(vz(n_beads_ref))
-
-	call ranvel(n_beads_ref,v,mass_ref,temp)
-    	iseed = iseed + 20
-    	call dran_ini(iseed)
-
-	do i = 1, n_beads_ref
-		theta = -pi/2.d0 + pi*dran_u()
-	    	phi = 2.0*pi*dran_u()
-	    	vx(i) = abs(v(i))*cos(theta)*cos(phi)
-	    	vy(i) = abs(v(i))*cos(theta)*sin(phi)
-	    	vz(i) = abs(v(i))*sin(theta)
-	end do
-
-
-	!!! START BROWNIAN SIMULATION !!!
 
 	dt = 1.d-3              !delta_t in picoseconds!
 	exp_const = exp(-dt/tau)
@@ -274,21 +278,97 @@ program eBDIMS2
 	ry_ckp = ry
 	rz_ckp = rz
 
-	vx_ckp = vx
-	vy_ckp = vy
-	vz_ckp = vz
+	! ---- CHECK FOR RESTART FILE ----
+	inquire(file='restart.bin', exist=restart_exists)
 
-	inquire(file='eBDIMS_confrms_list.txt',exist=exist)
-	if (exist) then
-		open(54,file = 'eBDIMS_confrms_list.txt',status = 'old')
-		close(54,status='delete')
+	if (restart_exists) then
+		! ---- RESTART BRANCH ----
+		print *, "Found restart.bin - resuming from checkpoint."
+		open(90, file='restart.bin', form='unformatted', status='old')
+		read(90) restart_run
+		read(90) restart_iseed
+		read(90) restart_DIMS_parameter
+		read(90) restart_DIMS_progress
+		read(90) restart_n_improvements
+		read(90) restart_n_frames
+		read(90) restart_time_cum
+		read(90) rx_ckp
+		read(90) ry_ckp
+		read(90) rz_ckp
+		read(90) vx_ckp
+		read(90) vy_ckp
+		read(90) vz_ckp
+		close(90)
+
+		! Restore state from checkpoint
+		n_improvements   = restart_n_improvements
+		n_frames         = restart_n_frames
+		DIMS_parameter   = restart_DIMS_parameter
+		DIMS_progress    = restart_DIMS_progress
+		time_cum         = restart_time_cum
+		iseed            = restart_iseed
+		rx               = rx_ckp
+		ry               = ry_ckp
+		rz               = rz_ckp
+		vx               = vx_ckp
+		vy               = vy_ckp
+		vz               = vz_ckp
+
+		! Re-seed RNG from saved seed
+		call amrset(iseed)
+		call dran_ini(iseed)
+
+		open(20, file='log_time.txt', status='old', position='append')
+		open(53, file='log.txt',      status='old', position='append')
+		write(53, '(a,i10)') "Restarting from checkpoint at step ", restart_run
+		write(53, '(a14,1x,i2,1x,i2,1x,i2)') "Restart time:", time(1), time(2), time(3)
+
+	else
+		! ---- FRESH START BRANCH ----
+		open(20, file='log_time.txt', status='new')
+		write(20,'(a29)') "#Time (s)    DIMS conv (%)   "
+
+		open(53, file='log.txt', status='new')
+		write(53, '(a28)') "Welcome: eBDIMS is starting!"
+		write(53, '(a14,1x,i2,1x,i2,1x,i2)') "Starting time:", time(1),time(2),time(3)
+
+		iseed = time(2) + time(3)
+		call amrset(iseed)
+
+		call ranvel(n_beads_ref, v, mass_ref, temp)
+		iseed = iseed + 20
+		call dran_ini(iseed)
+
+		do i = 1, n_beads_ref
+			theta = -pi/2.d0 + pi*dran_u()
+			phi   = 2.0*pi*dran_u()
+			vx(i) = abs(v(i))*cos(theta)*cos(phi)
+			vy(i) = abs(v(i))*cos(theta)*sin(phi)
+			vz(i) = abs(v(i))*sin(theta)
+		end do
+
+		vx_ckp = vx
+		vy_ckp = vy
+		vz_ckp = vz
+
+		restart_run = 0    ! fresh start: begin from step 1
 	end if
-	open(55,file='eBDIMS_confrms_list.txt',status='new')
+	! ---- END RESTART CHECK ----
 
-	DIMS_progress = 0.0d0
+	!!! START BROWNIAN SIMULATION !!!
+
+	! Open conformer list: append on restart, create fresh otherwise
+	inquire(file='eBDIMS_confrms_list.txt', exist=exist)
+	if (.not. exist) then
+		open(55, file='eBDIMS_confrms_list.txt', status='new')
+	else
+		open(55, file='eBDIMS_confrms_list.txt', status='old', position='append')
+	end if
+
+	DIMS_progress = DIMS_progress   ! already set from restart or initialised to 0
 	flag_DIMS_conv = 0
 
-	do runs = 1,itempsmax
+	do runs = restart_run+1, itempsmax
 
 		call dran_gv(randx,n_beads_ref)
 		call dran_gv(randy,n_beads_ref)
@@ -473,9 +553,67 @@ program eBDIMS2
 			end if
 		end if
 
+		! ---- PERIODIC CHECKPOINT SAVE ----
+		if (mod(runs, ckpt_write_freq) == 0) then
+			open(91, file='restart.bin', form='unformatted', status='replace')
+			write(91) runs
+			write(91) iseed
+			write(91) DIMS_parameter
+			write(91) DIMS_progress
+			write(91) n_improvements
+			write(91) n_frames
+			write(91) time_cum
+			write(91) rx_ckp
+			write(91) ry_ckp
+			write(91) rz_ckp
+			write(91) vx_ckp
+			write(91) vy_ckp
+			write(91) vz_ckp
+			close(91)
+		end if
+
+		! ---- WALL-CLOCK TIME LIMIT CHECK ----
+		call itime(time_curr)
+		wall_elapsed = 3600*(time_curr(1) - time_start(1)) &
+		             + 60*(time_curr(2)   - time_start(2)) &
+		             +    (time_curr(3)   - time_start(3))
+		if (wall_elapsed < 0) wall_elapsed = wall_elapsed + 86400
+		if (wall_elapsed >= wall_time_limit_s) then
+			print *, "Wall-clock limit reached at step ", runs, &
+			         " - saving checkpoint and exiting."
+			write(53,'(a,i10,a)') "Wall-clock limit reached at step ", runs, &
+			         ". Saving restart.bin and stopping."
+			open(91, file='restart.bin', form='unformatted', status='replace')
+			write(91) runs
+			write(91) iseed
+			write(91) DIMS_parameter
+			write(91) DIMS_progress
+			write(91) n_improvements
+			write(91) n_frames
+			write(91) time_cum
+			write(91) rx_ckp
+			write(91) ry_ckp
+			write(91) rz_ckp
+			write(91) vx_ckp
+			write(91) vy_ckp
+			write(91) vz_ckp
+			close(91)
+			close(55)
+			close(53)
+			close(20)
+			stop
+		end if
+
 	end do
 	
 	close(55)
+
+	! Remove restart file on successful completion so a fresh re-run starts clean
+	inquire(file='restart.bin', exist=restart_exists)
+	if (restart_exists) then
+		open(91, file='restart.bin', form='unformatted', status='old')
+		close(91, status='delete')
+	end if
 
 	if (flag_DIMS_conv.eq.1) then
 920 	format(a39,f5.2,a13)
